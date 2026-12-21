@@ -15,5 +15,5 @@ if not exist node_modules (
 )
 echo [INFO] Starting PrintSaaS Agent...
 echo.
-call npm start
+call node agent.js %*
 pause

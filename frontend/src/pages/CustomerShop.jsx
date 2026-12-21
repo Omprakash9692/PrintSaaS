@@ -20,24 +20,119 @@ import {
   IndianRupee,
   RefreshCw,
   ArrowLeft,
+  Trash2,
+  Sliders,
+  Layers,
+  Sparkles,
+  Info,
 } from "lucide-react";
 
 const CustomerShop = () => {
   const { shopCode } = useParams();
   const navigate = useNavigate();
   const [shop, setShop] = useState(null);
+  const [services, setServices] = useState(null);
+  const [pricing, setPricing] = useState(null);
   const [order, setOrder] = useState(null);
   const [pendingPayment, setPendingPayment] = useState(null);
-  const [file, setFile] = useState(null);
-  const [copies, setCopies] = useState(1);
-  const [colorMode, setColorMode] = useState("B/W");
-  const [sides, setSides] = useState("SINGLE");
-  const [paperSize, setPaperSize] = useState("A4");
+
+  // Multi-document list state
+  const [docs, setDocs] = useState([]);
+
+  // Batch "Apply to All" defaults state
+  const [batchSettings, setBatchSettings] = useState({
+    copies: 1,
+    colorMode: "B/W",
+    sides: "SINGLE",
+    paperSize: "A4",
+  });
+
   const [loading, setLoading] = useState(true);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [error, setError] = useState("");
   const [copiedId, setCopiedId] = useState(false);
+
+  const getRateFor = (color, size, side) => {
+    const s = (size || "A4").toLowerCase().includes("a3") ? "a3" : "a4";
+    const c = (color || "B/W").toUpperCase() === "COLOR" ? "color" : "bw";
+    const sd = (side || "SINGLE").toUpperCase() === "DOUBLE" ? "double" : "single";
+    const key = `${s}_${c}_${sd}`;
+    const paise = pricing?.[key];
+    return paise !== undefined ? (paise / 100).toFixed(2) : (c === "color" ? "10.00" : "2.00");
+  };
+
+  const detectPdfPageCount = async (file) => {
+    try {
+      const buffer = await file.arrayBuffer();
+      const bytes = new Uint8Array(buffer);
+      const text = new TextDecoder("latin1").decode(bytes);
+      const countMatch = text.match(/\/Count\s+(\d+)/);
+      if (countMatch && countMatch[1]) {
+        const cnt = parseInt(countMatch[1], 10);
+        if (cnt > 0) return cnt;
+      }
+      const pageMatches = text.match(/\/Type\s*\/Page\b/g);
+      if (pageMatches && pageMatches.length > 0) {
+        return pageMatches.length;
+      }
+    } catch (err) {
+      console.warn("Could not read PDF page count from arrayBuffer:", err);
+    }
+    return 1;
+  };
+
+  const parseClientPageRange = (rangeStr, totalPages) => {
+    if (!rangeStr || rangeStr.trim().toUpperCase() === "ALL") {
+      return { valid: true, pagesCount: totalPages, error: null };
+    }
+    const clean = rangeStr.replace(/\s+/g, "");
+    const parts = clean.split(",");
+    const pages = new Set();
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.includes("-")) {
+        const [startStr, endStr] = part.split("-");
+        const start = parseInt(startStr, 10);
+        const end = parseInt(endStr, 10);
+        if (isNaN(start) || isNaN(end) || start < 1 || end < start) {
+          return { valid: false, pagesCount: 0, error: `Invalid format: ${part}` };
+        }
+        if (end > totalPages) {
+          return { valid: false, pagesCount: 0, error: `Page ${end} exceeds total (${totalPages})` };
+        }
+        for (let p = start; p <= end; p++) pages.add(p);
+      } else {
+        const page = parseInt(part, 10);
+        if (isNaN(page) || page < 1) {
+          return { valid: false, pagesCount: 0, error: `Invalid page: ${part}` };
+        }
+        if (page > totalPages) {
+          return { valid: false, pagesCount: 0, error: `Page ${page} exceeds total (${totalPages})` };
+        }
+        pages.add(page);
+      }
+    }
+    return { valid: pages.size > 0, pagesCount: pages.size, error: null };
+  };
+
+  const getDocQuote = (doc) => {
+    const pr = parseClientPageRange(doc.pageRange, doc.pageCount || 1);
+    const pages = pr.valid ? pr.pagesCount : (doc.pageCount || 1);
+    const copies = Math.max(1, parseInt(doc.copies, 10) || 1);
+    const isDouble = doc.sides === "DOUBLE";
+    const impressions = isDouble ? Math.ceil(pages / 2) * copies : pages * copies;
+    const rateStr = getRateFor(doc.colorMode, doc.paperSize, doc.sides);
+    const rate = parseFloat(rateStr) || 2.0;
+    const cost = impressions * rate;
+    return {
+      impressions,
+      cost: cost.toFixed(2),
+      pages,
+      validRange: pr.valid,
+      rangeError: pr.error,
+    };
+  };
 
   useEffect(() => {
     const fetchShop = async () => {
@@ -51,6 +146,18 @@ const CustomerShop = () => {
         }
 
         setShop(data.shop);
+        if (data.services) {
+          setServices(data.services);
+          setBatchSettings((prev) => ({
+            ...prev,
+            colorMode: data.services.allowColor === false ? "B/W" : prev.colorMode,
+            paperSize: data.services.allowA3 === false ? "A4" : prev.paperSize,
+            sides: data.services.allowDuplex === false ? "SINGLE" : prev.sides,
+          }));
+        }
+        if (data.pricing) {
+          setPricing(data.pricing);
+        }
 
         if (data.shop?.shopCode && shopCode !== data.shop.shopCode) {
           navigate(`/shop/${data.shop.shopCode}`, { replace: true });
@@ -63,6 +170,83 @@ const CustomerShop = () => {
     };
     fetchShop();
   }, [shopCode, navigate]);
+
+  // Real-time polling for order progress tracking
+  useEffect(() => {
+    if (!order || !order.orderId) return;
+    if (order.status === "COMPLETED" || order.status === "PRINT_FAILED") return;
+
+    const interval = setInterval(async () => {
+      try {
+        const res = await fetch(`${API_URL}/orders/${order.orderId}`);
+        if (res.ok) {
+          const data = await res.json();
+          if (data.order) {
+            setOrder(data.order);
+          }
+        }
+      } catch (e) {
+        // quiet ignore
+      }
+    }, 3500);
+
+    return () => clearInterval(interval);
+  }, [order?.orderId, order?.status]);
+
+  const handleFilesAdded = async (newFileList) => {
+    if (!newFileList || newFileList.length === 0) return;
+    const newItems = [];
+    for (let i = 0; i < newFileList.length; i++) {
+      const file = newFileList[i];
+      if (file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf")) {
+        const detectedPages = await detectPdfPageCount(file);
+        newItems.push({
+          id: "doc_" + Date.now() + "_" + Math.random().toString(36).substr(2, 6),
+          file,
+          name: file.name,
+          size: file.size,
+          copies: batchSettings.copies || 1,
+          colorMode: batchSettings.colorMode || "B/W",
+          sides: batchSettings.sides || "SINGLE",
+          paperSize: batchSettings.paperSize || "A4",
+          pageRange: "ALL",
+          isCustomRange: false,
+          pageCount: detectedPages || 1,
+        });
+      }
+    }
+    if (newItems.length === 0) {
+      alert("Please select valid PDF documents (.pdf)");
+      return;
+    }
+    setDocs((prev) => [...prev, ...newItems]);
+  };
+
+  const removeDoc = (id) => {
+    setDocs((prev) => prev.filter((d) => d.id !== id));
+  };
+
+  const updateDoc = (id, key, value) => {
+    setDocs((prev) =>
+      prev.map((d) => {
+        if (d.id !== id) return d;
+        const updated = { ...d, [key]: value };
+        return updated;
+      })
+    );
+  };
+
+  const applyToAllDocs = () => {
+    setDocs((prev) =>
+      prev.map((d) => ({
+        ...d,
+        copies: batchSettings.copies,
+        colorMode: batchSettings.colorMode,
+        sides: batchSettings.sides,
+        paperSize: batchSettings.paperSize,
+      }))
+    );
+  };
 
   const loadRazorpayScript = () => {
     return new Promise((resolve) => {
@@ -81,18 +265,48 @@ const CustomerShop = () => {
   const handleSubmit = async (e) => {
     e.preventDefault();
 
-    if (!file) {
-      alert("Please select a PDF document");
+    if (docs.length === 0) {
+      alert("Please upload at least one PDF document");
       return;
+    }
+
+    // Check for any invalid custom page ranges
+    for (const doc of docs) {
+      const pr = parseClientPageRange(doc.pageRange, doc.pageCount);
+      if (!pr.valid) {
+        alert(`Document "${doc.name}" has an invalid page range: ${pr.error || "Please check page numbers"}`);
+        return;
+      }
     }
 
     setIsSubmitting(true);
     const formData = new FormData();
-    formData.append("document", file);
-    formData.append("copies", copies);
-    formData.append("colorMode", colorMode);
-    formData.append("sides", sides);
-    formData.append("paperSize", paperSize);
+
+    // Append multiple files under 'documents' field
+    docs.forEach((doc) => {
+      formData.append("documents", doc.file);
+    });
+
+    // Provide single-file backward compatibility
+    if (docs.length === 1) {
+      formData.append("document", docs[0].file);
+      formData.append("copies", docs[0].copies);
+      formData.append("colorMode", docs[0].colorMode);
+      formData.append("sides", docs[0].sides);
+      formData.append("paperSize", docs[0].paperSize);
+      formData.append("pageRange", docs[0].pageRange);
+    }
+
+    // Detailed per-document configuration array
+    const documentConfigs = docs.map((doc) => ({
+      copies: doc.copies,
+      colorMode: doc.colorMode,
+      sides: doc.sides,
+      paperSize: doc.paperSize,
+      pageRange: doc.pageRange,
+      pageCount: doc.pageCount,
+    }));
+    formData.append("documentConfigs", JSON.stringify(documentConfigs));
 
     try {
       const cleanCode = shopCode ? shopCode.trim() : "";
@@ -150,7 +364,6 @@ const CustomerShop = () => {
 
     const { payment, order: currentOrder } = pendingPayment;
 
-    // If mock/sandbox mode is requested or keys are not provided
     if (payment.isMock) {
       await handleVerifyPayment({
         isMock: true,
@@ -187,7 +400,7 @@ const CustomerShop = () => {
         contact: "",
       },
       theme: {
-        color: "#2563eb",
+        color: "#4f46e5",
       },
     };
 
@@ -215,6 +428,17 @@ const CustomerShop = () => {
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   };
+
+  // Compute live subtotal summary across all documents
+  const estimatedSubtotal = docs.reduce((acc, d) => {
+    const q = getDocQuote(d);
+    return acc + (parseFloat(q.cost) || 0);
+  }, 0);
+  const serviceFee = (services?.serviceFeePaise || 0) / 100;
+  const estimatedTotal = Math.max(
+    (services?.minimumOrderPaise || 100) / 100,
+    estimatedSubtotal + (docs.length > 0 ? serviceFee : 0)
+  ).toFixed(2);
 
   if (loading) {
     return (
@@ -255,18 +479,30 @@ const CustomerShop = () => {
     );
   }
 
-  // State 1: Payment Checkout Screen (Before Print Starts)
+  // State 1: Combined Payment Checkout Screen
   if (pendingPayment) {
     const { order: pendingOrder, payment } = pendingPayment;
-    const pages = pendingOrder.pricing?.pages || 1;
-    const rate = pendingOrder.pricing?.ratePerPage || 2;
+    const docList = pendingOrder.documents && pendingOrder.documents.length > 0
+      ? pendingOrder.documents
+      : [{
+          docId: "DOC-1",
+          filename: pendingOrder.filename || pendingOrder.document?.filename || "document.pdf",
+          copies: pendingOrder.copies,
+          colorMode: pendingOrder.colorMode,
+          sides: pendingOrder.sides,
+          paperSize: pendingOrder.paperSize,
+          pageRange: pendingOrder.pageRange || "ALL",
+          pageCount: pendingOrder.pricing?.pages || 1,
+          pricing: pendingOrder.pricing,
+        }];
+
     const totalAmount = pendingOrder.pricing?.totalAmount || payment.amount;
 
     return (
       <div className="app-container">
         <Navbar />
         <main className="main-content">
-          <div className="confirmation-container" style={{ maxWidth: "520px" }}>
+          <div className="confirmation-container" style={{ maxWidth: "600px", margin: "0 auto", padding: "1.5rem 1rem" }}>
             <div className="saas-card" style={{ padding: "2.25rem 2rem" }}>
               <div style={{ display: "flex", justifyContent: "center", marginBottom: "1.25rem" }}>
                 <div
@@ -274,7 +510,7 @@ const CustomerShop = () => {
                     width: "60px",
                     height: "60px",
                     borderRadius: "50%",
-                    backgroundColor: "rgba(37, 99, 235, 0.1)",
+                    backgroundColor: "rgba(79, 70, 229, 0.1)",
                     color: "var(--primary)",
                     display: "flex",
                     alignItems: "center",
@@ -286,49 +522,67 @@ const CustomerShop = () => {
               </div>
 
               <h1 style={{ fontSize: "1.65rem", marginBottom: "0.35rem", textAlign: "center" }}>
-                Complete Payment
+                Complete Order Payment
               </h1>
               <p style={{ color: "var(--text-secondary)", fontSize: "0.925rem", textAlign: "center", marginBottom: "1.75rem" }}>
-                Payment is required before your document is printed at <strong>{shop?.shopName}</strong>.
+                One single payment for {docList.length} {docList.length === 1 ? "document" : "documents"} at <strong>{shop?.shopName}</strong>.
               </p>
 
-              {/* Order & Price Summary Card */}
+              {/* Multi-Document Itemized Breakdown */}
               <div
                 style={{
-                  background: "var(--bg-secondary)",
+                  background: "var(--bg-secondary, #f8fafc)",
                   borderRadius: "var(--radius-md)",
                   padding: "1.25rem",
                   marginBottom: "1.75rem",
                   border: "1px solid var(--border-color)",
                 }}
               >
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.75rem", fontSize: "0.9rem" }}>
-                  <span style={{ color: "var(--text-secondary)" }}>Document:</span>
-                  <span style={{ fontWeight: "600", color: "var(--text-main)", maxWidth: "220px", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap" }}>
-                    {pendingOrder.filename}
-                  </span>
+                <div style={{ fontWeight: "700", fontSize: "0.95rem", marginBottom: "0.75rem", color: "var(--text-main)" }}>
+                  Order Documents ({docList.length})
                 </div>
 
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.75rem", fontSize: "0.9rem" }}>
-                  <span style={{ color: "var(--text-secondary)" }}>Detected Pages:</span>
-                  <span style={{ fontWeight: "600", color: "var(--text-main)" }}>
-                    {pages} {pages === 1 ? "page" : "pages"}
-                  </span>
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.75rem", marginBottom: "1rem" }}>
+                  {docList.map((doc, idx) => {
+                    const docPrice = doc.pricing?.totalAmount !== undefined
+                      ? doc.pricing.totalAmount
+                      : (doc.pricing?.subtotalPaise ? (doc.pricing.subtotalPaise / 100).toFixed(2) : "0.00");
+                    return (
+                      <div
+                        key={doc.docId || idx}
+                        style={{
+                          background: "#fff",
+                          padding: "0.75rem 1rem",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-color)",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
+                      >
+                        <div style={{ overflow: "hidden", paddingRight: "0.5rem" }}>
+                          <div style={{ fontWeight: "600", fontSize: "0.875rem", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap" }}>
+                            {doc.filename}
+                          </div>
+                          <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                            {doc.copies}x • {doc.colorMode} • {doc.sides} • {doc.paperSize}
+                            {doc.pageRange && doc.pageRange !== "ALL" ? ` • Range: ${doc.pageRange}` : ` • ${doc.pageCount || 1} pgs`}
+                          </div>
+                        </div>
+                        <div style={{ fontWeight: "700", fontSize: "0.95rem", color: "var(--text-main)", whiteSpace: "nowrap" }}>
+                          ₹{docPrice}
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
 
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.75rem", fontSize: "0.9rem" }}>
-                  <span style={{ color: "var(--text-secondary)" }}>Print Options:</span>
-                  <span style={{ fontWeight: "600", color: "var(--text-main)" }}>
-                    {pendingOrder.copies} {pendingOrder.copies === 1 ? "copy" : "copies"} • {pendingOrder.colorMode} • {pendingOrder.paperSize}
-                  </span>
-                </div>
-
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.75rem", fontSize: "0.9rem" }}>
-                  <span style={{ color: "var(--text-secondary)" }}>Rate per page:</span>
-                  <span style={{ fontWeight: "600", color: "var(--text-main)" }}>
-                    ₹{rate} / page
-                  </span>
-                </div>
+                {pendingOrder.pricing?.serviceFeePaise > 0 && (
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem", fontSize: "0.85rem", color: "var(--text-secondary)" }}>
+                    <span>Shop Handling / Service Fee:</span>
+                    <span>₹{(pendingOrder.pricing.serviceFeePaise / 100).toFixed(2)}</span>
+                  </div>
+                )}
 
                 <div
                   style={{
@@ -341,7 +595,7 @@ const CustomerShop = () => {
                   }}
                 >
                   <span style={{ fontWeight: "700", fontSize: "1.05rem", color: "var(--text-main)" }}>
-                    Total Amount:
+                    Total Combined Amount:
                   </span>
                   <span style={{ fontWeight: "800", fontSize: "1.4rem", color: "var(--primary)" }}>
                     ₹{totalAmount}
@@ -371,11 +625,10 @@ const CustomerShop = () => {
                   )}
                 </button>
 
-                {/* Demo / Sandbox Payment Button for easy testing without keys */}
                 {payment.isMock && (
                   <div style={{ textAlign: "center", marginTop: "0.25rem" }}>
                     <span style={{ fontSize: "0.8rem", color: "var(--text-muted)", display: "block", marginBottom: "0.5rem" }}>
-                      💡 Razorpay test keys not configured yet. You can test with simulated instant payment:
+                      💡 Instant simulated payment available (Shop gateway in test mode):
                     </span>
                     <button
                       type="button"
@@ -397,14 +650,14 @@ const CustomerShop = () => {
                   style={{ width: "100%", justifyContent: "center", fontSize: "0.9rem" }}
                 >
                   <ArrowLeft size={16} />
-                  Change Print Options
+                  Change Document Options
                 </button>
               </div>
 
               <div className="privacy-notice" style={{ textAlign: "left", marginTop: "1rem" }}>
                 <Lock size={16} style={{ flexShrink: 0, marginTop: "2px" }} />
                 <span>
-                  <strong>Safe & Direct:</strong> Document will only be sent to the physical printer after payment is confirmed.
+                  <strong>Safe & Direct:</strong> Each document job will be authorized on the shop's printer after payment.
                 </span>
               </div>
             </div>
@@ -414,21 +667,53 @@ const CustomerShop = () => {
     );
   }
 
-  // State 2: Order Placed & Payment Confirmed
+  // State 2: Order Placed & Payment Confirmed with Per-Document Live Tracking
   if (order) {
+    const docList = order.documents && order.documents.length > 0
+      ? order.documents
+      : [{
+          docId: "DOC-1",
+          filename: order.filename || order.document?.filename || "document.pdf",
+          copies: order.copies,
+          colorMode: order.colorMode,
+          status: order.status,
+        }];
+
+    const allCompleted = order.status === "COMPLETED";
+    const hasFailed = order.status === "PRINT_FAILED";
+
     return (
       <div className="app-container">
         <Navbar />
         <main className="main-content">
-          <div className="confirmation-container">
-            <div className="saas-card" style={{ padding: "2.5rem 1.75rem" }}>
-              <div className="success-badge-icon">
-                <CheckCircle2 size={44} />
+          <div className="confirmation-container" style={{ maxWidth: "620px", margin: "0 auto", padding: "1.5rem 1rem" }}>
+            <div className="saas-card" style={{ padding: "2.5rem 1.75rem", textAlign: "center" }}>
+              <div
+                className="success-badge-icon"
+                style={{
+                  background: allCompleted
+                    ? "rgba(16, 185, 129, 0.15)"
+                    : hasFailed
+                      ? "rgba(239, 68, 68, 0.15)"
+                      : "rgba(79, 70, 229, 0.15)",
+                  color: allCompleted ? "#059669" : hasFailed ? "#dc2626" : "var(--primary)",
+                  margin: "0 auto 1.25rem",
+                  width: "64px",
+                  height: "64px",
+                  borderRadius: "50%",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "center",
+                }}
+              >
+                {allCompleted ? <CheckCircle2 size={40} /> : <Printer size={36} />}
               </div>
 
-              <h1 style={{ fontSize: "1.875rem", marginBottom: "0.375rem" }}>Payment Successful!</h1>
+              <h1 style={{ fontSize: "1.875rem", marginBottom: "0.375rem" }}>
+                {allCompleted ? "All Prints Completed!" : "Printing in Progress"}
+              </h1>
               <p style={{ color: "var(--text-secondary)", fontSize: "0.975rem" }}>
-                Your payment of <strong>₹{order.pricing?.totalAmount || 0}</strong> was verified. Your document is now queued for printing at <strong>{shop?.shopName || "the print shop"}</strong>.
+                Payment verified (₹{order.pricing?.totalAmount || 0}). Your documents are processing at <strong>{shop?.shopName || "the print shop"}</strong>.
               </p>
 
               <div style={{ margin: "1.75rem 0" }}>
@@ -439,7 +724,14 @@ const CustomerShop = () => {
                   className="order-id-highlight"
                   onClick={() => handleCopyOrderId(order.orderId)}
                   title="Click to copy Order ID"
-                  style={{ cursor: "pointer" }}
+                  style={{
+                    cursor: "pointer",
+                    fontFamily: "monospace",
+                    fontSize: "1.6rem",
+                    fontWeight: "800",
+                    color: "var(--primary)",
+                    margin: "0.5rem 0",
+                  }}
                 >
                   {order.orderId}
                 </div>
@@ -448,7 +740,7 @@ const CustomerShop = () => {
                     type="button"
                     onClick={() => handleCopyOrderId(order.orderId)}
                     className="btn-secondary"
-                    style={{ fontSize: "0.85rem", padding: "0.4rem 0.85rem" }}
+                    style={{ fontSize: "0.85rem", padding: "0.4rem 0.85rem", margin: "0 auto" }}
                   >
                     {copiedId ? <Check size={14} style={{ color: "#10b981" }} /> : <Copy size={14} />}
                     {copiedId ? "Copied to clipboard!" : "Copy Order ID"}
@@ -456,8 +748,98 @@ const CustomerShop = () => {
                 </div>
               </div>
 
+              {/* Document Progress List */}
+              <div
+                style={{
+                  background: "var(--bg-secondary, #f8fafc)",
+                  borderRadius: "var(--radius-md)",
+                  padding: "1.25rem",
+                  margin: "1.5rem 0",
+                  textAlign: "left",
+                  border: "1px solid var(--border-color)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
+                  <span style={{ fontWeight: "700", fontSize: "0.9rem", color: "var(--text-main)" }}>
+                    Document Status ({docList.length})
+                  </span>
+                  <span style={{ fontSize: "0.75rem", color: "var(--text-muted)", display: "flex", alignItems: "center", gap: "4px" }}>
+                    <RefreshCw size={12} className="spin-icon" /> Live tracking
+                  </span>
+                </div>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: "0.6rem" }}>
+                  {docList.map((doc, idx) => {
+                    const st = doc.status || "PENDING";
+                    const isDone = st === "COMPLETED";
+                    const isPrint = st === "PRINTING";
+                    const isFail = st === "PRINT_FAILED";
+
+                    return (
+                      <div
+                        key={doc.docId || idx}
+                        style={{
+                          background: "#fff",
+                          padding: "0.65rem 0.85rem",
+                          borderRadius: "var(--radius-sm)",
+                          border: "1px solid var(--border-color)",
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                        }}
+                      >
+                        <div style={{ overflow: "hidden", paddingRight: "0.5rem" }}>
+                          <div style={{ fontWeight: "600", fontSize: "0.85rem", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap" }}>
+                            {doc.filename}
+                          </div>
+                          <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                            {doc.copies}x • {doc.colorMode}
+                            {doc.pageRange && doc.pageRange !== "ALL" ? ` • Pages: ${doc.pageRange}` : ""}
+                          </div>
+                        </div>
+
+                        <span
+                          style={{
+                            fontSize: "0.75rem",
+                            fontWeight: "700",
+                            padding: "0.25rem 0.6rem",
+                            borderRadius: "var(--radius-full, 999px)",
+                            background: isDone
+                              ? "rgba(16, 185, 129, 0.12)"
+                              : isPrint
+                                ? "rgba(59, 130, 246, 0.12)"
+                                : isFail
+                                  ? "rgba(239, 68, 68, 0.12)"
+                                  : "rgba(245, 158, 11, 0.12)",
+                            color: isDone
+                              ? "#059669"
+                              : isPrint
+                                ? "#2563eb"
+                                : isFail
+                                  ? "#dc2626"
+                                  : "#d97706",
+                            border: `1px solid ${
+                              isDone
+                                ? "rgba(16, 185, 129, 0.3)"
+                                : isPrint
+                                  ? "rgba(59, 130, 246, 0.3)"
+                                  : isFail
+                                    ? "rgba(239, 68, 68, 0.3)"
+                                    : "rgba(245, 158, 11, 0.3)"
+                            }`,
+                            whiteSpace: "nowrap",
+                          }}
+                        >
+                          {isDone ? "✓ Done" : isPrint ? "⏳ Printing..." : isFail ? "✕ Failed" : "Queued"}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
               <p style={{ color: "var(--text-main)", fontWeight: "600", fontSize: "0.95rem", marginBottom: "1.5rem" }}>
-                Please show this Order ID at the counter to collect your prints.
+                Show this Order ID at the counter to collect your prints.
               </p>
 
               <button
@@ -465,8 +847,9 @@ const CustomerShop = () => {
                 className="btn-primary"
                 onClick={() => {
                   setOrder(null);
-                  setFile(null);
+                  setDocs([]);
                 }}
+                style={{ margin: "0 auto" }}
               >
                 <Plus size={18} />
                 Place Another Order
@@ -475,7 +858,7 @@ const CustomerShop = () => {
               <div className="privacy-notice" style={{ marginTop: "1.75rem", textAlign: "left" }}>
                 <Lock size={18} style={{ flexShrink: 0, marginTop: "2px" }} />
                 <span>
-                  <strong>Privacy Note:</strong> Your document is temporarily stored for printing and is deleted after the print workflow completes.
+                  <strong>Privacy Note:</strong> Each document is securely deleted immediately after its physical printing completes.
                 </span>
               </div>
             </div>
@@ -485,15 +868,15 @@ const CustomerShop = () => {
     );
   }
 
-  // State 3: Upload Form Page
+  // State 3: Multi-PDF Upload & Individual Document Configuration Form
   return (
     <div className="app-container">
       <Navbar />
 
       <main className="main-content">
-        <div className="customer-page-container">
+        <div className="customer-page-container" style={{ maxWidth: "780px", margin: "0 auto", padding: "1.5rem 1rem" }}>
           {/* Shop Header Banner */}
-          <div className="saas-card shop-header-card">
+          <div className="saas-card shop-header-card" style={{ marginBottom: "1.5rem" }}>
             <div className="shop-avatar-icon">
               <Store size={28} />
             </div>
@@ -502,231 +885,491 @@ const CustomerShop = () => {
             </div>
             <h1 className="shop-header-title">{shop?.shopName}</h1>
             <p className="shop-header-subtitle">
-              Send your document securely to this print shop without sharing personal numbers.
+              Upload multiple PDF documents with individual color, copies, and page range configurations.
             </p>
           </div>
 
-          {/* Form Card */}
-          <form onSubmit={handleSubmit} className="saas-card">
-            {/* Upload PDF Section */}
+          <form onSubmit={handleSubmit} className="saas-card" style={{ padding: "2rem" }}>
+            {/* Upload PDF Section (Multi-PDF Dropzone) */}
             <div style={{ marginBottom: "1.75rem" }}>
-              <h3 style={{ fontSize: "1.1rem", marginBottom: "0.75rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
-                <FileText size={18} style={{ color: "var(--primary)" }} />
-                Upload PDF Document
-              </h3>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
+                <h3 style={{ fontSize: "1.15rem", display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                  <FileText size={20} style={{ color: "var(--primary)" }} />
+                  Upload PDF Documents
+                </h3>
+                {docs.length > 0 && (
+                  <span style={{ fontSize: "0.85rem", color: "var(--text-muted)" }}>
+                    {docs.length} {docs.length === 1 ? "file" : "files"} selected
+                  </span>
+                )}
+              </div>
 
               <div
-                className={`upload-dropzone ${file ? "has-file" : ""}`}
-                onClick={() => document.getElementById("pdf-file-input").click()}
+                className={`upload-dropzone ${docs.length > 0 ? "has-file" : ""}`}
+                onClick={() => document.getElementById("pdf-files-input").click()}
+                style={{ cursor: "pointer", padding: docs.length > 0 ? "1.5rem" : "2.5rem" }}
               >
                 <input
-                  id="pdf-file-input"
+                  id="pdf-files-input"
                   type="file"
                   accept=".pdf"
+                  multiple
                   style={{ display: "none" }}
-                  onChange={(e) => setFile(e.target.files[0])}
+                  onChange={(e) => {
+                    handleFilesAdded(e.target.files);
+                    e.target.value = "";
+                  }}
                 />
 
                 <div className="upload-icon-circle">
-                  <Upload size={26} />
+                  <Upload size={28} />
                 </div>
-                <div className="upload-title">
-                  {file ? "Change PDF Document" : "Select PDF Document"}
+                <div className="upload-title" style={{ fontSize: "1.1rem", fontWeight: "700" }}>
+                  {docs.length > 0 ? "Add More PDF Files" : "Select or Drop PDF Files"}
                 </div>
                 <div className="upload-subtitle">
-                  Supports PDF files up to 25MB
+                  Supports multiple PDF files up to 25MB each
                 </div>
 
-                <button type="button" className="btn-upload-trigger">
+                <button type="button" className="btn-upload-trigger" style={{ marginTop: "0.5rem" }}>
                   <FileCheck size={16} />
-                  {file ? "Choose Different PDF" : "Choose PDF"}
+                  Browse Files
                 </button>
               </div>
-
-              {/* Selected File Feedback */}
-              {file && (
-                <div className="selected-file-box">
-                  <div className="file-info-group">
-                    <div className="file-icon-badge">
-                      <FileText size={22} />
-                    </div>
-                    <div>
-                      <div className="file-name">{file.name}</div>
-                      <div className="file-size">{formatFileSize(file.size)}</div>
-                    </div>
-                  </div>
-                  <span className="badge badge-completed">Selected</span>
-                </div>
-              )}
             </div>
 
-            {/* Print Options */}
-            <div style={{ borderTop: "2px solid var(--border-color)", paddingTop: "1.5rem", marginBottom: "1.75rem" }}>
-              <h3 style={{ fontSize: "1.2rem", marginBottom: "1.25rem", color: "var(--text-main)" }}>
-                Print Options
-              </h3>
-
-              {/* Copies Stepper */}
-              <div style={{ marginBottom: "1.5rem" }}>
-                <div className="option-section-title">Number of Copies</div>
-                <div className="stepper-control">
+            {/* "Apply to All" Batch Toolbar */}
+            {docs.length > 1 && (
+              <div
+                style={{
+                  background: "var(--primary-light, #eef2ff)",
+                  border: "1px solid var(--primary-border, #c7d2fe)",
+                  borderRadius: "var(--radius-md)",
+                  padding: "1.25rem",
+                  marginBottom: "1.75rem",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.75rem" }}>
+                  <div style={{ fontWeight: "700", fontSize: "0.95rem", color: "var(--primary)", display: "flex", alignItems: "center", gap: "0.4rem" }}>
+                    <Sparkles size={16} />
+                    Apply-to-All Quick Settings
+                  </div>
                   <button
                     type="button"
-                    className="btn-stepper"
-                    disabled={Number(copies) <= 1}
-                    onClick={() => setCopies(Math.max(1, Number(copies) - 1))}
+                    onClick={applyToAllDocs}
+                    className="btn-primary"
+                    style={{ fontSize: "0.8rem", padding: "0.4rem 0.85rem" }}
                   >
-                    <Minus size={18} />
+                    Apply to All {docs.length} PDFs
                   </button>
+                </div>
 
-                  <input
-                    type="number"
-                    min="1"
-                    max="100"
-                    className="stepper-input"
-                    value={copies}
-                    onChange={(e) => setCopies(e.target.value)}
-                  />
+                <div style={{ display: "flex", flexWrap: "wrap", gap: "1rem", alignItems: "center" }}>
+                  {/* Batch Copies */}
+                  <div style={{ display: "flex", alignItems: "center", gap: "0.35rem" }}>
+                    <span style={{ fontSize: "0.8rem", fontWeight: "600", color: "var(--text-secondary)" }}>Copies:</span>
+                    <button
+                      type="button"
+                      className="btn-stepper"
+                      style={{ width: "26px", height: "26px" }}
+                      disabled={batchSettings.copies <= 1}
+                      onClick={() => setBatchSettings((p) => ({ ...p, copies: Math.max(1, p.copies - 1) }))}
+                    >
+                      <Minus size={13} />
+                    </button>
+                    <span style={{ fontWeight: "700", fontSize: "0.85rem", minWidth: "18px", textAlign: "center" }}>
+                      {batchSettings.copies}
+                    </span>
+                    <button
+                      type="button"
+                      className="btn-stepper"
+                      style={{ width: "26px", height: "26px" }}
+                      onClick={() => setBatchSettings((p) => ({ ...p, copies: p.copies + 1 }))}
+                    >
+                      <Plus size={13} />
+                    </button>
+                  </div>
 
-                  <button
-                    type="button"
-                    className="btn-stepper"
-                    disabled={Number(copies) >= 100}
-                    onClick={() => setCopies(Number(copies) + 1)}
-                  >
-                    <Plus size={18} />
-                  </button>
+                  {/* Batch Color */}
+                  {services?.allowColor !== false && (
+                    <div style={{ display: "flex", gap: "0.35rem" }}>
+                      <button
+                        type="button"
+                        onClick={() => setBatchSettings((p) => ({ ...p, colorMode: "B/W" }))}
+                        className={`pill-option ${batchSettings.colorMode === "B/W" ? "active" : ""}`}
+                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.8rem" }}
+                      >
+                        B/W
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBatchSettings((p) => ({ ...p, colorMode: "COLOR" }))}
+                        className={`pill-option ${batchSettings.colorMode === "COLOR" ? "active" : ""}`}
+                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.8rem" }}
+                      >
+                        Color
+                      </button>
+                    </div>
+                  )}
 
-                  <span style={{ fontSize: "0.95rem", fontWeight: "600", color: "var(--text-secondary)", marginLeft: "0.25rem" }}>
-                    {Number(copies) === 1 ? "copy" : "copies"}
+                  {/* Batch Sides */}
+                  {services?.allowDuplex !== false && (
+                    <div style={{ display: "flex", gap: "0.35rem" }}>
+                      <button
+                        type="button"
+                        onClick={() => setBatchSettings((p) => ({ ...p, sides: "SINGLE" }))}
+                        className={`pill-option ${batchSettings.sides === "SINGLE" ? "active" : ""}`}
+                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.8rem" }}
+                      >
+                        Single Sided
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBatchSettings((p) => ({ ...p, sides: "DOUBLE" }))}
+                        className={`pill-option ${batchSettings.sides === "DOUBLE" ? "active" : ""}`}
+                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.8rem" }}
+                      >
+                        Double Sided
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Batch Paper Size */}
+                  {services?.allowA3 !== false && (
+                    <div style={{ display: "flex", gap: "0.35rem" }}>
+                      <button
+                        type="button"
+                        onClick={() => setBatchSettings((p) => ({ ...p, paperSize: "A4" }))}
+                        className={`pill-option ${batchSettings.paperSize === "A4" ? "active" : ""}`}
+                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.8rem" }}
+                      >
+                        A4
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setBatchSettings((p) => ({ ...p, paperSize: "A3" }))}
+                        className={`pill-option ${batchSettings.paperSize === "A3" ? "active" : ""}`}
+                        style={{ padding: "0.3rem 0.65rem", fontSize: "0.8rem" }}
+                      >
+                        A3
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Individual Document Cards */}
+            {docs.length > 0 && (
+              <div style={{ marginBottom: "1.75rem" }}>
+                <h3 style={{ fontSize: "1.1rem", marginBottom: "1rem", color: "var(--text-main)" }}>
+                  Configure Documents ({docs.length})
+                </h3>
+
+                <div style={{ display: "flex", flexDirection: "column", gap: "1rem" }}>
+                  {docs.map((doc, index) => {
+                    const q = getDocQuote(doc);
+                    return (
+                      <div
+                        key={doc.id}
+                        style={{
+                          background: "#ffffff",
+                          border: "1px solid var(--border-color)",
+                          borderRadius: "var(--radius-md)",
+                          padding: "1.25rem",
+                          boxShadow: "var(--shadow-sm)",
+                        }}
+                      >
+                        {/* Header: File info & Remove button */}
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "1rem" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", overflow: "hidden" }}>
+                            <div
+                              style={{
+                                width: "36px",
+                                height: "36px",
+                                borderRadius: "var(--radius-sm)",
+                                background: "rgba(79, 70, 229, 0.1)",
+                                color: "var(--primary)",
+                                display: "flex",
+                                alignItems: "center",
+                                justifyContent: "center",
+                                flexShrink: 0,
+                              }}
+                            >
+                              <FileText size={20} />
+                            </div>
+                            <div style={{ overflow: "hidden" }}>
+                              <div style={{ fontWeight: "700", fontSize: "0.95rem", textOverflow: "ellipsis", overflow: "hidden", whiteSpace: "nowrap" }}>
+                                {index + 1}. {doc.name}
+                              </div>
+                              <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                                {formatFileSize(doc.size)} • {doc.pageCount} {doc.pageCount === 1 ? "page detected" : "pages detected"}
+                              </div>
+                            </div>
+                          </div>
+
+                          <div style={{ display: "flex", alignItems: "center", gap: "0.75rem" }}>
+                            <span
+                              style={{
+                                fontWeight: "800",
+                                fontSize: "1rem",
+                                color: "var(--primary)",
+                                background: "var(--primary-light, #eef2ff)",
+                                padding: "0.25rem 0.6rem",
+                                borderRadius: "var(--radius-sm)",
+                              }}
+                            >
+                              ₹{q.cost}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => removeDoc(doc.id)}
+                              title="Remove document"
+                              style={{
+                                background: "none",
+                                border: "none",
+                                color: "#ef4444",
+                                cursor: "pointer",
+                                padding: "0.25rem",
+                                borderRadius: "4px",
+                              }}
+                            >
+                              <Trash2 size={18} />
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Setting Toggles Grid */}
+                        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: "0.75rem", marginBottom: "0.75rem" }}>
+                          {/* Copies */}
+                          <div>
+                            <div style={{ fontSize: "0.75rem", fontWeight: "600", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>
+                              Copies
+                            </div>
+                            <div style={{ display: "flex", alignItems: "center", gap: "0.3rem" }}>
+                              <button
+                                type="button"
+                                className="btn-stepper"
+                                style={{ width: "26px", height: "26px" }}
+                                disabled={doc.copies <= 1}
+                                onClick={() => updateDoc(doc.id, "copies", Math.max(1, doc.copies - 1))}
+                              >
+                                <Minus size={12} />
+                              </button>
+                              <input
+                                type="number"
+                                min="1"
+                                max="100"
+                                value={doc.copies}
+                                onChange={(e) => updateDoc(doc.id, "copies", Math.max(1, parseInt(e.target.value, 10) || 1))}
+                                style={{ width: "40px", textAlign: "center", padding: "0.2rem", border: "1px solid var(--border-color)", borderRadius: "4px" }}
+                              />
+                              <button
+                                type="button"
+                                className="btn-stepper"
+                                style={{ width: "26px", height: "26px" }}
+                                onClick={() => updateDoc(doc.id, "copies", doc.copies + 1)}
+                              >
+                                <Plus size={12} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* Color Mode */}
+                          <div>
+                            <div style={{ fontSize: "0.75rem", fontWeight: "600", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>
+                              Color Mode
+                            </div>
+                            <select
+                              value={doc.colorMode}
+                              onChange={(e) => updateDoc(doc.id, "colorMode", e.target.value)}
+                              style={{ width: "100%", padding: "0.35rem 0.5rem", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-color)" }}
+                            >
+                              <option value="B/W">B/W (₹{getRateFor("B/W", doc.paperSize, doc.sides)}/p)</option>
+                              {services?.allowColor !== false && (
+                                <option value="COLOR">Color (₹{getRateFor("COLOR", doc.paperSize, doc.sides)}/p)</option>
+                              )}
+                            </select>
+                          </div>
+
+                          {/* Sides */}
+                          <div>
+                            <div style={{ fontSize: "0.75rem", fontWeight: "600", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>
+                              Sides
+                            </div>
+                            <select
+                              value={doc.sides}
+                              onChange={(e) => updateDoc(doc.id, "sides", e.target.value)}
+                              style={{ width: "100%", padding: "0.35rem 0.5rem", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-color)" }}
+                            >
+                              <option value="SINGLE">Single Sided</option>
+                              {services?.allowDuplex !== false && (
+                                <option value="DOUBLE">Double Sided (Duplex)</option>
+                              )}
+                            </select>
+                          </div>
+
+                          {/* Paper Size */}
+                          <div>
+                            <div style={{ fontSize: "0.75rem", fontWeight: "600", color: "var(--text-secondary)", marginBottom: "0.25rem" }}>
+                              Paper Size
+                            </div>
+                            <select
+                              value={doc.paperSize}
+                              onChange={(e) => updateDoc(doc.id, "paperSize", e.target.value)}
+                              style={{ width: "100%", padding: "0.35rem 0.5rem", borderRadius: "var(--radius-sm)", border: "1px solid var(--border-color)" }}
+                            >
+                              <option value="A4">A4</option>
+                              {services?.allowA3 !== false && (
+                                <option value="A3">A3</option>
+                              )}
+                            </select>
+                          </div>
+                        </div>
+
+                        {/* Page Range Selection */}
+                        <div style={{ borderTop: "1px dashed var(--border-color)", paddingTop: "0.75rem" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: "1rem", flexWrap: "wrap", marginBottom: "0.4rem" }}>
+                            <span style={{ fontSize: "0.75rem", fontWeight: "600", color: "var(--text-secondary)" }}>Pages:</span>
+                            <label style={{ fontSize: "0.8rem", display: "inline-flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
+                              <input
+                                type="radio"
+                                name={`pageRangeMode_${doc.id}`}
+                                checked={!doc.isCustomRange}
+                                onChange={() => {
+                                  updateDoc(doc.id, "isCustomRange", false);
+                                  updateDoc(doc.id, "pageRange", "ALL");
+                                }}
+                              />
+                              All ({doc.pageCount} pages)
+                            </label>
+
+                            <label style={{ fontSize: "0.8rem", display: "inline-flex", alignItems: "center", gap: "4px", cursor: "pointer" }}>
+                              <input
+                                type="radio"
+                                name={`pageRangeMode_${doc.id}`}
+                                checked={doc.isCustomRange}
+                                onChange={() => {
+                                  updateDoc(doc.id, "isCustomRange", true);
+                                  if (doc.pageRange === "ALL") updateDoc(doc.id, "pageRange", "1");
+                                }}
+                              />
+                              Custom Range
+                            </label>
+                          </div>
+
+                          {doc.isCustomRange && (
+                            <div style={{ marginTop: "0.35rem" }}>
+                              <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+                                <input
+                                  type="text"
+                                  value={doc.pageRange}
+                                  placeholder="e.g. 1-5, 8, 11-13"
+                                  onChange={(e) => updateDoc(doc.id, "pageRange", e.target.value)}
+                                  style={{
+                                    flex: 1,
+                                    padding: "0.35rem 0.6rem",
+                                    fontSize: "0.825rem",
+                                    borderRadius: "var(--radius-sm)",
+                                    border: `1px solid ${q.validRange ? "var(--border-color)" : "#ef4444"}`,
+                                  }}
+                                />
+                                <span style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
+                                  ({q.pages} {q.pages === 1 ? "page" : "pages"} selected)
+                                </span>
+                              </div>
+                              {!q.validRange && (
+                                <div style={{ color: "#ef4444", fontSize: "0.75rem", marginTop: "0.25rem" }}>
+                                  ⚠️ {q.rangeError || "Invalid page range"}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Combined Pricing Summary Box */}
+            {docs.length > 0 && (
+              <div
+                style={{
+                  background: "var(--bg-secondary, #f8fafc)",
+                  borderRadius: "var(--radius-md)",
+                  padding: "1.25rem",
+                  marginBottom: "1.75rem",
+                  border: "1px solid var(--border-color)",
+                }}
+              >
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem", fontSize: "0.9rem" }}>
+                  <span style={{ color: "var(--text-secondary)" }}>Total Documents:</span>
+                  <span style={{ fontWeight: "600", color: "var(--text-main)" }}>{docs.length}</span>
+                </div>
+
+                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem", fontSize: "0.9rem" }}>
+                  <span style={{ color: "var(--text-secondary)" }}>Documents Subtotal:</span>
+                  <span style={{ fontWeight: "600", color: "var(--text-main)" }}>₹{estimatedSubtotal.toFixed(2)}</span>
+                </div>
+
+                {serviceFee > 0 && (
+                  <div style={{ display: "flex", justifyContent: "space-between", marginBottom: "0.5rem", fontSize: "0.9rem" }}>
+                    <span style={{ color: "var(--text-secondary)" }}>Shop Handling Fee:</span>
+                    <span style={{ fontWeight: "600", color: "var(--text-main)" }}>₹{serviceFee.toFixed(2)}</span>
+                  </div>
+                )}
+
+                <div
+                  style={{
+                    borderTop: "1px dashed var(--border-color)",
+                    paddingTop: "0.75rem",
+                    marginTop: "0.5rem",
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                  }}
+                >
+                  <span style={{ fontWeight: "700", fontSize: "1.05rem", color: "var(--text-main)" }}>
+                    Estimated Total:
+                  </span>
+                  <span style={{ fontWeight: "800", fontSize: "1.4rem", color: "var(--primary)" }}>
+                    ₹{estimatedTotal}
                   </span>
                 </div>
               </div>
-
-              {/* Color Mode */}
-              <div style={{ marginBottom: "1.5rem" }}>
-                <div className="option-section-title">Color Mode</div>
-                <div className="pill-group">
-                  <label className={`pill-option ${colorMode === "B/W" ? "active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="colorMode"
-                      value="B/W"
-                      checked={colorMode === "B/W"}
-                      onChange={(e) => setColorMode(e.target.value)}
-                    />
-                    <span style={{ marginRight: "0.5rem", fontWeight: "800" }}>
-                      {colorMode === "B/W" ? "●" : "○"}
-                    </span>
-                    Black & White (₹2 / page)
-                  </label>
-                  <label className={`pill-option ${colorMode === "COLOR" ? "active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="colorMode"
-                      value="COLOR"
-                      checked={colorMode === "COLOR"}
-                      onChange={(e) => setColorMode(e.target.value)}
-                    />
-                    <span style={{ marginRight: "0.5rem", fontWeight: "800" }}>
-                      {colorMode === "COLOR" ? "●" : "○"}
-                    </span>
-                    Full Color (₹10 / page)
-                  </label>
-                </div>
-              </div>
-
-              {/* Print Sides */}
-              <div style={{ marginBottom: "1.5rem" }}>
-                <div className="option-section-title">Print Sides</div>
-                <div className="pill-group">
-                  <label className={`pill-option ${sides === "SINGLE" ? "active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="sides"
-                      value="SINGLE"
-                      checked={sides === "SINGLE"}
-                      onChange={(e) => setSides(e.target.value)}
-                    />
-                    <span style={{ marginRight: "0.5rem", fontWeight: "800" }}>
-                      {sides === "SINGLE" ? "●" : "○"}
-                    </span>
-                    Single Sided
-                  </label>
-                  <label className={`pill-option ${sides === "DOUBLE" ? "active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="sides"
-                      value="DOUBLE"
-                      checked={sides === "DOUBLE"}
-                      onChange={(e) => setSides(e.target.value)}
-                    />
-                    <span style={{ marginRight: "0.5rem", fontWeight: "800" }}>
-                      {sides === "DOUBLE" ? "●" : "○"}
-                    </span>
-                    Double Sided (Duplex)
-                  </label>
-                </div>
-              </div>
-
-              {/* Paper Size */}
-              <div style={{ marginBottom: "1.75rem" }}>
-                <div className="option-section-title">Paper Size</div>
-                <div className="pill-group">
-                  <label className={`pill-option ${paperSize === "A4" ? "active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="paperSize"
-                      value="A4"
-                      checked={paperSize === "A4"}
-                      onChange={(e) => setPaperSize(e.target.value)}
-                    />
-                    <span style={{ marginRight: "0.5rem", fontWeight: "800" }}>
-                      {paperSize === "A4" ? "●" : "○"}
-                    </span>
-                    A4 (Standard)
-                  </label>
-                  <label className={`pill-option ${paperSize === "A3" ? "active" : ""}`}>
-                    <input
-                      type="radio"
-                      name="paperSize"
-                      value="A3"
-                      checked={paperSize === "A3"}
-                      onChange={(e) => setPaperSize(e.target.value)}
-                    />
-                    <span style={{ marginRight: "0.5rem", fontWeight: "800" }}>
-                      {paperSize === "A3" ? "●" : "○"}
-                    </span>
-                    A3 (Large)
-                  </label>
-                </div>
-              </div>
-            </div>
+            )}
 
             {/* Submit Action */}
             <button
               type="submit"
               className="btn-primary"
-              disabled={isSubmitting}
+              disabled={isSubmitting || docs.length === 0}
+              style={{ width: "100%", justifyContent: "center", fontSize: "1.05rem", padding: "0.85rem" }}
             >
               {isSubmitting ? (
                 <>
                   <RefreshCw size={18} className="spin-icon" />
-                  Calculating cost & preparing payment...
+                  Calculating final quote & preparing payment...
                 </>
               ) : (
                 <>
                   <CreditCard size={20} />
-                  Proceed to Payment
+                  {docs.length > 1
+                    ? `Proceed to Payment (₹${estimatedTotal})`
+                    : docs.length === 1
+                      ? `Proceed to Payment (₹${estimatedTotal})`
+                      : "Upload Documents to Continue"}
                 </>
               )}
             </button>
 
             {/* Privacy Note */}
-            <div className="privacy-notice">
+            <div className="privacy-notice" style={{ marginTop: "1.25rem" }}>
               <Lock size={18} style={{ flexShrink: 0, marginTop: "2px" }} />
               <div>
-                <strong>Pay before print:</strong> Once paid, your print job will be safely sent to the counter printer and your document automatically removed after printing.
+                <strong>Secure Printing:</strong> Documents are sent to the shop's printer only after verified payment and deleted immediately once printed.
               </div>
             </div>
           </form>

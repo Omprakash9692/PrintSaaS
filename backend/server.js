@@ -9,6 +9,11 @@ import shopRoutes from "./routes/shopRoutes.js";
 import orderRoutes from "./routes/orderRoutes.js";
 import { cleanupOldOrders } from "./utils/cleanupOrders.js";
 import agentRoutes from "./routes/agentRoutes.js";
+import adminRoutes from "./routes/adminRoutes.js";
+import subscriptionRoutes from "./routes/subscriptionRoutes.js";
+import { migrateExistingAgents } from "./models/PrintAgent.js";
+import { seedDefaultPlans } from "./models/SubscriptionPlan.js";
+import { processSubscriptionLifecycle } from "./utils/subscriptionService.js";
 
 dotenv.config();
 
@@ -25,7 +30,10 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 //connect to database
-connectDB();
+connectDB().then(() => {
+  migrateExistingAgents();
+  seedDefaultPlans();
+});
 
 //middlewares
 
@@ -68,7 +76,16 @@ app.use(
     credentials: true,
   })
 );
-app.use(express.json());
+// Capture rawBody specifically for Razorpay webhook HMAC verification
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      if (req.originalUrl && req.originalUrl.startsWith("/api/subscriptions/webhook")) {
+        req.rawBody = buf;
+      }
+    },
+  })
+);
 
 // Serve uploaded files as static assets
 app.use("/uploads", express.static(path.join(__dirname, "uploads")));
@@ -78,6 +95,8 @@ app.use("/api/auth", authRoutes);
 app.use("/api/shops", shopRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/agents", agentRoutes);
+app.use("/api/admin", adminRoutes);
+app.use("/api/subscriptions", subscriptionRoutes);
 
 app.get("/", (req,res)=>{
     res.send("API is running...");
@@ -93,4 +112,5 @@ cleanupOldOrders();
 
 setInterval(()=>{
     cleanupOldOrders();
+    processSubscriptionLifecycle();
 },60*60*1000);

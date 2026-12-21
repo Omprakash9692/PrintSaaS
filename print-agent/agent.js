@@ -2,6 +2,7 @@ import axios from "axios";
 import fs from "fs";
 import path from "path";
 import config from "./config.js";
+import logger from "./src/logger.js";
 import { printDocument, getSystemPrinters } from "./printService.js";
 
 const api = axios.create({
@@ -9,6 +10,7 @@ const api = axios.create({
   headers: {
     Authorization: `Bearer ${config.agentToken}`,
   },
+  timeout: 15000,
 });
 
 const getJobs = async () => {
@@ -16,31 +18,48 @@ const getJobs = async () => {
   return response.data;
 };
 
+let cachedPrinters = [];
+
 const sendHeartbeat = async () => {
-  const response = await api.post("/agents/heartbeat");
+  const response = await api.post("/agents/heartbeat", {
+    version: config.agentVersion,
+    printerMode: config.printerMode,
+    printerName: config.printerName,
+    agentId: config.agentId,
+    printers: cachedPrinters
+  });
   return response.data;
 };
 
-const downloadDocument = async (orderId) => {
-  const response = await api.get(`/agents/jobs/${orderId}/document`, {
+const downloadDocument = async (orderId, docId = null) => {
+  const url = docId
+    ? `/agents/jobs/${orderId}/${docId}/document`
+    : `/agents/jobs/${orderId}/document`;
+  const response = await api.get(url, {
     responseType: "arraybuffer",
   });
 
   const tempDir = path.join(process.cwd(), "temp");
 
   if (!fs.existsSync(tempDir)) {
-    fs.mkdirSync(tempDir);
+    fs.mkdirSync(tempDir, { recursive: true });
   }
 
-  const filePath = path.join(tempDir, `${orderId}.pdf`);
+  const fileTag = docId ? `${orderId}_${docId}` : orderId;
+  const filePath = path.join(tempDir, `${fileTag}.pdf`);
   fs.writeFileSync(filePath, response.data);
 
   return filePath;
 };
 
-const updateJobStatus = async (orderId, status) => {
-  const response = await api.patch(`/agents/jobs/${orderId}/status`, {
+const updateJobStatus = async (orderId, status, extra = {}, docId = null) => {
+  const url = docId
+    ? `/agents/jobs/${orderId}/${docId}/status`
+    : `/agents/jobs/${orderId}/status`;
+  const response = await api.patch(url, {
     status,
+    docId,
+    ...extra
   });
 
   return response.data;
@@ -52,101 +71,153 @@ const processJob = async (job) => {
 
   try {
     if (!job || !job.orderId) {
-      throw new Error("Invalid print job");
+      throw new Error("Invalid print job payload");
     }
 
-    console.log(`\n⏳ Processing job: ${job.orderId}`);
+    const docId = job.docId || null;
+    const targetPrinterName = job.targetPrinter?.name || job.targetPrinter || null;
+    logger.info(`⏳ Leased job [${job.orderId}${docId ? `/${docId}` : ""}] (${job.copies} copies • ${job.colorMode}) -> Target: [${targetPrinterName || "Auto"}]`);
 
-    // 1. Change PENDING → PRINTING
-    await updateJobStatus(job.orderId, "PRINTING");
+    // 1. Confirm/Maintain status in PRINTING
+    await updateJobStatus(job.orderId, "PRINTING", {}, docId);
 
     // 2. Download PDF
-    filePath = await downloadDocument(job.orderId);
+    filePath = await downloadDocument(job.orderId, docId);
 
     if (!fs.existsSync(filePath)) {
-      throw new Error("Downloaded PDF was not found");
+      throw new Error("Downloaded PDF was not found on local disk");
     }
 
-    console.log(`📥 PDF downloaded to: ${filePath}`);
+    logger.info(`📥 PDF downloaded: ${filePath} (${fs.statSync(filePath).size} bytes)`);
 
     if (!job.copies || job.copies < 1) {
       throw new Error("Invalid number of copies");
     }
 
-    // 3. Print document
-    await printDocument(filePath, {
+    // 3. Print document to targeted printer with explicit color/monochrome and page range flags
+    const spoolResult = await printDocument(filePath, {
       copies: job.copies,
       colorMode: job.colorMode,
       sides: job.sides,
       paperSize: job.paperSize,
-    });
+      pageRange: job.pageRange || "ALL",
+      selectedPagesCount: job.selectedPagesCount,
+    }, targetPrinterName);
 
-    // 4. Change PRINTING → COMPLETED
-    await updateJobStatus(job.orderId, "COMPLETED");
+    // 4. Change PRINTING → COMPLETED with spool tracking details
+    await updateJobStatus(job.orderId, "COMPLETED", {
+      spoolerJobId: spoolResult?.spoolerJobId || null,
+      spooledAt: spoolResult?.spooledAt || new Date()
+    }, docId);
 
-    console.log(`✅ Job ${job.orderId} COMPLETED successfully`);
+    logger.info(`✅ Job [${job.orderId}${docId ? `/${docId}` : ""}] COMPLETED successfully on [${targetPrinterName || "Default"}]`);
   } catch (error) {
-    console.error(
-      `❌ Job ${job?.orderId || "unknown"} failed:`,
+    logger.error(
+      `Job [${job?.orderId || "unknown"}] failed:`,
       error.response?.data?.message || error.message
     );
 
     try {
       if (job?.orderId) {
-        await updateJobStatus(job.orderId, "PRINT_FAILED");
-        console.log(`⚠️ Job ${job.orderId} marked as PRINT_FAILED`);
+        await updateJobStatus(job.orderId, "PRINT_FAILED", {
+          failureReason: error.response?.data?.message || error.message
+        }, job.docId || null);
+        logger.warn(`Job [${job.orderId}] reported as PRINT_FAILED to cloud`);
       }
     } catch (statusError) {
-      console.error(
+      logger.error(
         "Failed to update print failure status:",
         statusError.response?.data?.message || statusError.message
       );
     }
   } finally {
-    // 5. Delete temporary PDF
+    // 5. Clean up temporary downloaded PDF file
     if (filePath && fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-      console.log("🗑️  Temporary PDF deleted");
+      try {
+        fs.unlinkSync(filePath);
+        logger.info(`🗑️  Temporary document [${path.basename(filePath)}] deleted from disk`);
+      } catch (delErr) {
+        // ignore deletion error
+      }
     }
   }
 };
 
-const main = async () => {
-  console.log("=================================================");
-  console.log("       🖨️   PrintSaaS Agent v2 Active           ");
-  console.log("=================================================");
-  console.log(`📡 API URL      : ${config.apiUrl}`);
-  console.log(`⚙️  Printer Mode : ${config.printerMode.toUpperCase()}`);
+let isShuttingDown = false;
+const gracefulShutdown = (signal) => {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  logger.info(`Received ${signal}. Shutting down PrintSaaS Agent gracefully...`);
 
-  if (config.printerMode !== "mock") {
-    console.log("🔍 Scanning system printers...");
-    const printers = await getSystemPrinters();
-    if (printers.length > 0) {
-      console.log("🖨️  Detected System Printers:");
-      printers.forEach((p, idx) => console.log(`   ${idx + 1}. ${p.name || p}`));
-    } else {
-      console.log("⚠️  No physical printers detected. Defaulting to system spooler.");
+  try {
+    const tempDir = path.join(process.cwd(), "temp");
+    if (fs.existsSync(tempDir)) {
+      const files = fs.readdirSync(tempDir);
+      for (const file of files) {
+        try {
+          fs.unlinkSync(path.join(tempDir, file));
+        } catch (e) {}
+      }
     }
-  } else {
-    console.log("🧪 Mock Mode Enabled: Print outputs will be saved to 'printed_jobs/'");
+  } catch (e) {}
+
+  logger.info("PrintSaaS Agent shutdown complete.");
+  process.exit(0);
+};
+
+process.on("SIGINT", () => gracefulShutdown("SIGINT"));
+process.on("SIGTERM", () => gracefulShutdown("SIGTERM"));
+
+const main = async () => {
+  if (!config.agentToken) {
+    logger.error("Agent is not paired! Please run `node agent.js --setup` to configure your connection.");
+    process.exit(1);
   }
 
-  console.log("\n🚀 Listening for print jobs...\n");
+  console.log("=================================================");
+  console.log(`       🖨️   PrintSaaS Agent v${config.agentVersion} Active           `);
+  console.log("=================================================");
+  logger.info(`API Endpoint    : ${config.apiUrl}`);
+  logger.info(`Agent ID        : ${config.agentId || "Configured"}`);
+  logger.info(`Shop Code       : ${config.shopCode || "Connected"}`);
+  logger.info(`Printer Mode    : ${config.printerMode.toUpperCase()}`);
+  logger.info(`Persistent Logs : ${logger.getLogDirectory()}`);
 
-  while (true) {
+  logger.info("🔍 Enumerating and inspecting installed printers & hardware capabilities...");
+  try {
+    cachedPrinters = await getSystemPrinters();
+    if (cachedPrinters.length > 0) {
+      logger.info(`🖨️  Discovered ${cachedPrinters.length} Printer(s):`);
+      cachedPrinters.forEach((p, idx) => {
+        const colorTag = p.supportsColor ? "🎨 Color" : "⚫ B/W";
+        const duplexTag = p.supportsDuplex ? "🔄 Duplex" : "📄 Simplex";
+        const paperTag = (p.supportedPapers || ["A4"]).join("/");
+        logger.info(`   ${idx + 1}. [${p.name}] - ${colorTag} • ${duplexTag} • ${paperTag} (Status: ${p.status})`);
+      });
+    } else {
+      logger.warn("No printers detected. Defaulting to system print spooler.");
+    }
+  } catch (e) {
+    logger.warn(`Could not enumerate system printers: ${e.message}`);
+  }
+
+  logger.info("🚀 Listening for print jobs...\n");
+
+  while (!isShuttingDown) {
     try {
       await sendHeartbeat();
       const data = await getJobs();
 
       if (data.count > 0) {
-        console.log(`📋 ${data.count} pending print job(s) found.`);
+        logger.info(`📋 ${data.count} pending print job(s) leased for processing.`);
         for (const job of data.jobs) {
+          if (isShuttingDown) break;
           await processJob(job);
         }
       }
     } catch (error) {
-      console.error(
-        "⚠️  Agent error:",
+      logger.error(
+        "Agent loop error:",
         error.response?.data?.message || error.message
       );
     }

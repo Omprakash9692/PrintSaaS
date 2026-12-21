@@ -33,7 +33,21 @@ export const protectAgent = async (req, res, next) => {
             });
         }
 
+        const clientIp = (req.headers["x-forwarded-for"] || req.ip || req.socket?.remoteAddress || "")
+            .toString()
+            .split(",")[0]
+            .trim();
+
         agent.lastSeenAt = new Date();
+        if (clientIp) {
+            agent.ipAddress = clientIp;
+        }
+
+        // Backward compatibility fallback if agentId not populated yet
+        if (!agent.agentId) {
+            agent.agentId = `AGT-${agent._id.toString().slice(-6).toUpperCase()}`;
+        }
+
         await agent.save();
 
         req.agent = agent;

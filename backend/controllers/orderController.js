@@ -1,5 +1,11 @@
 import Order from "../models/Order.js";
 import User from "../models/User.js";
+import ShopSettings, { getOrCreateShopSettings } from "../models/ShopSettings.js";
+import { calculatePrintQuote, calculateMultiDocQuote } from "../utils/pricingEngine.js";
+import { parseAndValidatePageRange } from "../utils/pageRangeValidator.js";
+import { decryptSecret } from "../utils/encryption.js";
+import { canCreateOrderForShop } from "../middleware/subscriptionMiddleware.js";
+import Subscription from "../models/Subscription.js";
 import crypto from "crypto";
 import fs from "fs";
 import path from "path";
@@ -7,14 +13,66 @@ import { uploadToImageKit, isImageKitConfigured } from "../config/imagekit.js";
 import { PDFDocument } from "pdf-lib";
 import {
   getRazorpayInstance,
+  getShopRazorpayInstance,
   isRazorpayConfigured,
   getRazorpayKeyId,
 } from "../config/razorpay.js";
 
-export const createOrder = async (req, res) => {
+/**
+ * Public: Calculate Verified Backend Quotation without Creating an Order
+ */
+export const calculateQuote = async (req, res) => {
   try {
     const { shopCode } = req.params;
-    const { copies, colorMode, sides, paperSize } = req.body;
+    const cleanCode = (shopCode || "").trim().toUpperCase();
+    const shop = await User.findOne({
+      $or: [{ shopCode: cleanCode }, { shopCode }]
+    });
+
+    if (!shop) {
+      return res.status(404).json({ message: "Shop not found" });
+    }
+
+    const settings = await getOrCreateShopSettings(shop.shopCode);
+
+    // Multi-document quotation
+    if (req.body.documents && Array.isArray(req.body.documents) && req.body.documents.length > 0) {
+      const multiQuote = calculateMultiDocQuote(settings, req.body.documents);
+      return res.status(200).json({
+        shopCode: shop.shopCode,
+        quotation: multiQuote,
+        isMultiDoc: true
+      });
+    }
+
+    const { pageCount, copies, colorMode, sides, paperSize, pageRange } = req.body;
+    const quotation = calculatePrintQuote(settings, {
+      pageCount: parseInt(pageCount, 10) || 1,
+      copies: parseInt(copies, 10) || 1,
+      colorMode: colorMode || "B/W",
+      sides: sides || "SINGLE",
+      paperSize: paperSize || "A4",
+      pageRange: pageRange || "ALL",
+    });
+
+    return res.status(200).json({
+      shopCode: shop.shopCode,
+      quotation,
+      isMultiDoc: false
+    });
+  } catch (error) {
+    return res.status(400).json({
+      message: error.message || "Failed to calculate quote"
+    });
+  }
+};
+
+/**
+ * Public: Create Order with Dynamic Pricing and Direct-to-Shop Gateway Support
+ */
+export const createOrder = async (req, res) => {
+  try {
+    const shopCode = req.params?.shopCode || req.body?.shopCode;
 
     let cleanParam = shopCode || "";
     try {
@@ -25,7 +83,7 @@ export const createOrder = async (req, res) => {
     cleanParam = cleanParam.trim();
 
     const escapedParam = cleanParam.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const flexPattern = escapedParam.replace(/[-_\s]+/g, "[\\s-_]*");
+    const flexPattern = escapedParam.replace(/[-_\s]+/g, "[\\s_\\-]*");
 
     let shopNameRegex = null;
     try {
@@ -42,7 +100,7 @@ export const createOrder = async (req, res) => {
       queryConditions.push({ shopName: shopNameRegex });
     }
 
-    //check shop
+    // Check shop existence
     const shop = await User.findOne({ $or: queryConditions });
 
     if (!shop) {
@@ -51,100 +109,216 @@ export const createOrder = async (req, res) => {
       });
     }
 
-    // check file
-    if (!req.file) {
-      return res.status(400).json({
-        message: "PDF file is required",
+    if (shop.status === "SUSPENDED") {
+      return res.status(403).json({
+        message: "This print shop is currently suspended and cannot accept new orders.",
       });
     }
 
-    //validate copies
-    const numberOfCopies = Number(copies);
+    const settings = await getOrCreateShopSettings(shop.shopCode);
 
-    if (
-      !Number.isInteger(numberOfCopies) ||
-      numberOfCopies < 1 ||
-      numberOfCopies > 100
-    ) {
+    // 1. Gather all incoming files / document representations
+    let incomingFiles = [];
+    if (req.files && Array.isArray(req.files.documents) && req.files.documents.length > 0) {
+      incomingFiles = req.files.documents;
+    } else if (req.files && Array.isArray(req.files.document) && req.files.document.length > 0) {
+      incomingFiles = req.files.document;
+    } else if (req.file) {
+      incomingFiles = [req.file];
+    }
+
+    let jsonDocuments = [];
+    if (req.body?.documents && Array.isArray(req.body.documents) && req.body.documents.length > 0) {
+      jsonDocuments = req.body.documents;
+    } else if (req.body?.document) {
+      jsonDocuments = [req.body.document];
+    }
+
+    if (incomingFiles.length === 0 && jsonDocuments.length === 0) {
       return res.status(400).json({
-        message: "Copies must be between 1 and 100",
+        message: "PDF file(s) are required",
       });
     }
 
-    // Determine actual PDF page count
-    let pageCount = 1;
-    if (req.file.buffer) {
+    // Parse documentConfigs passed from frontend (JSON array or string)
+    let parsedConfigs = [];
+    if (req.body.documentConfigs) {
       try {
-        const pdfDoc = await PDFDocument.load(req.file.buffer, {
-          ignoreEncryption: true,
-        });
-        pageCount = pdfDoc.getPageCount() || 1;
-      } catch (pdfErr) {
-        console.warn("⚠️ Could not count PDF pages, defaulting to 1:", pdfErr.message);
-        pageCount = 1;
+        parsedConfigs = typeof req.body.documentConfigs === "string"
+          ? JSON.parse(req.body.documentConfigs)
+          : req.body.documentConfigs;
+      } catch (err) {
+        parsedConfigs = [];
       }
     }
 
-    // Calculate Pricing
-    // Standard rates:
-    // B/W A4: ₹2 / page | B/W A3: ₹5 / page
-    // COLOR A4: ₹10 / page | COLOR A3: ₹20 / page
-    const isColor = (colorMode || "B/W").toUpperCase() === "COLOR";
-    const isA3 = (paperSize || "A4").toUpperCase() === "A3";
+    const totalDocsCount = incomingFiles.length > 0 ? incomingFiles.length : jsonDocuments.length;
 
-    let ratePerPage = 2;
-    if (isColor) {
-      ratePerPage = isA3 ? 20 : 10;
-    } else {
-      ratePerPage = isA3 ? 5 : 2;
+    // Enforce shop subscription order & document quotas (never blocks already-paid orders)
+    const quota = await canCreateOrderForShop(shop.shopCode, totalDocsCount);
+    if (!quota.allowed) {
+      return res.status(403).json({
+        message: quota.reason,
+        code: quota.code,
+        limit: quota.limit,
+        currentPlan: quota.currentPlan
+      });
     }
 
-    const totalPagesToPrint = pageCount * numberOfCopies;
-    const totalAmount = totalPagesToPrint * ratePerPage;
+    const rawDocSpecs = [];
 
-    // Handle File Storage (ImageKit attempt with automatic Local Disk Fallback)
-    let imagekitResult = null;
-    let localFilePath = req.file.path || null;
+    for (let i = 0; i < totalDocsCount; i++) {
+      const cfg = (Array.isArray(parsedConfigs) && parsedConfigs[i]) ? parsedConfigs[i] : {};
+      const fileObj = incomingFiles[i] || null;
+      const jsonDoc = jsonDocuments[i] || {};
 
-    if (req.file.buffer) {
-      if (isImageKitConfigured()) {
+      let pageCount = 1;
+      let filename = fileObj?.originalname || jsonDoc.fileName || jsonDoc.filename || `Document-${i + 1}.pdf`;
+      let size = fileObj?.size || jsonDoc.size || 1024;
+      let buffer = fileObj?.buffer || null;
+
+      if (buffer) {
         try {
-          imagekitResult = await uploadToImageKit(
-            req.file.buffer,
-            req.file.originalname
-          );
-        } catch (uploadError) {
-          console.warn("⚠️ ImageKit upload failed. Falling back to local storage:", uploadError.message);
+          const pdfDoc = await PDFDocument.load(buffer, { ignoreEncryption: true });
+          pageCount = pdfDoc.getPageCount() || 1;
+        } catch (pdfErr) {
+          console.warn(`Could not count pages for ${filename}, defaulting to 1:`, pdfErr.message);
+          pageCount = 1;
         }
+      } else {
+        pageCount = Math.max(1, parseInt(jsonDoc.pageCount || jsonDoc.pages || cfg.pageCount, 10) || 1);
       }
 
-      // If ImageKit is not configured OR if ImageKit upload failed, save locally
-      if (!imagekitResult) {
-        const uploadsDir = path.join(process.cwd(), "uploads");
-        if (!fs.existsSync(uploadsDir)) {
-          fs.mkdirSync(uploadsDir, { recursive: true });
+      const copies = Math.max(1, parseInt(cfg.copies || jsonDoc.copies || req.body.copies || req.body.printOptions?.copies, 10) || 1);
+      const colorMode = (cfg.colorMode || jsonDoc.colorMode || req.body.colorMode || req.body.printOptions?.colorMode || "B/W").toUpperCase();
+      const sides = (cfg.sides || cfg.side || jsonDoc.sides || req.body.sides || req.body.printOptions?.sides || "SINGLE").toUpperCase();
+      const paperSize = (cfg.paperSize || jsonDoc.paperSize || req.body.paperSize || req.body.printOptions?.paperSize || "A4").toUpperCase();
+      const pageRange = cfg.pageRange || jsonDoc.pageRange || req.body.pageRange || "ALL";
+
+      rawDocSpecs.push({
+        index: i,
+        docId: `DOC-${i + 1}`,
+        filename,
+        size,
+        buffer,
+        jsonDoc,
+        pageCount,
+        copies,
+        colorMode,
+        sides,
+        paperSize,
+        pageRange
+      });
+    }
+
+    // 2. Validate multi-document quotation & page ranges
+    let multiQuote;
+    try {
+      multiQuote = calculateMultiDocQuote(settings, rawDocSpecs);
+    } catch (quoteErr) {
+      return res.status(400).json({ message: quoteErr.message });
+    }
+
+    // Generate human-friendly order ID or use specified one
+    const orderId = (req.body?.orderId && req.body.orderId.trim())
+      ? req.body.orderId.trim()
+      : "ORD-" + crypto.randomBytes(3).toString("hex").toUpperCase();
+
+    // 3. Storage Upload per Document
+    const uploadsDir = path.join(process.cwd(), "uploads");
+    if (!fs.existsSync(uploadsDir)) {
+      fs.mkdirSync(uploadsDir, { recursive: true });
+    }
+
+    const orderDocuments = [];
+    for (let i = 0; i < rawDocSpecs.length; i++) {
+      const spec = rawDocSpecs[i];
+      const docQuote = multiQuote.documents[i];
+      let localPath = null;
+      let cloudUrl = null;
+      let cloudFileId = null;
+
+      if (spec.buffer) {
+        if (isImageKitConfigured()) {
+          try {
+            const ikResult = await uploadToImageKit(spec.buffer, spec.filename);
+            cloudUrl = ikResult.url;
+            cloudFileId = ikResult.fileId;
+          } catch (uploadErr) {
+            console.warn(`ImageKit upload failed for ${spec.filename}:`, uploadErr.message);
+          }
         }
-        const uniqueFilename = `${Date.now()}-${Math.round(Math.random() * 1e9)}-${req.file.originalname.replace(/[^a-zA-Z0-9.-]/g, "_")}`;
-        const fullLocalPath = path.join(uploadsDir, uniqueFilename);
-        fs.writeFileSync(fullLocalPath, req.file.buffer);
-        localFilePath = path.join("uploads", uniqueFilename);
-        console.log(`📁 Order document saved locally to: ${localFilePath}`);
+
+        if (!cloudUrl) {
+          const uniqueFilename = `${orderId}-${spec.docId}-${spec.filename.replace(/[^a-zA-Z0-9.-]/g, "_")}`;
+          const fullDiskPath = path.join(uploadsDir, uniqueFilename);
+          fs.writeFileSync(fullDiskPath, spec.buffer);
+          localPath = path.join("uploads", uniqueFilename);
+        }
+      } else if (spec.jsonDoc) {
+        cloudUrl = spec.jsonDoc.fileUrl || spec.jsonDoc.url || null;
+        cloudFileId = spec.jsonDoc.fileId || null;
+        localPath = spec.jsonDoc.path || null;
+      }
+
+      orderDocuments.push({
+        docId: spec.docId,
+        filename: spec.filename,
+        path: localPath,
+        url: cloudUrl,
+        fileId: cloudFileId,
+        publicId: cloudFileId,
+        size: spec.size,
+        pageCount: docQuote.pageCount,
+        pageRange: docQuote.pageRange,
+        selectedPagesCount: docQuote.selectedPagesCount,
+        selectedPagesList: docQuote.selectedPagesList,
+        printOptions: {
+          copies: docQuote.copies,
+          colorMode: docQuote.colorMode,
+          sides: docQuote.sides,
+          paperSize: docQuote.paperSize,
+        },
+        pricing: {
+          pages: docQuote.selectedPagesCount,
+          copies: docQuote.copies,
+          sheets: docQuote.sheetsCount,
+          ratePerPagePaise: docQuote.ratePerPagePaise,
+          ratePerPage: Number(docQuote.ratePerPage),
+          docCostPaise: docQuote.docCostPaise,
+          docCost: Number(docQuote.docCost),
+        },
+        status: "PAYMENT_PENDING"
+      });
+    }
+
+    // 4. Resolve Gateway & Create Razorpay Order
+    let razorpayOrderId = null;
+    let activeKeyId = null;
+    let isMockPayment = false;
+    const paymentConfig = settings.paymentConfig || {};
+    let rzpInstance = null;
+
+    if (paymentConfig.mode === "DIRECT_RAZORPAY" && paymentConfig.razorpayKeyId && paymentConfig.razorpayKeySecretEncrypted) {
+      const decryptedSecret = decryptSecret(paymentConfig.razorpayKeySecretEncrypted);
+      if (decryptedSecret) {
+        rzpInstance = getShopRazorpayInstance({
+          keyId: paymentConfig.razorpayKeyId,
+          keySecret: decryptedSecret,
+        });
+        activeKeyId = paymentConfig.razorpayKeyId;
       }
     }
 
-    // Generate human-friendly order ID
-    const orderId =
-      "ORD-" + crypto.randomBytes(3).toString("hex").toUpperCase();
+    if (!rzpInstance && isRazorpayConfigured() && paymentConfig.mode !== "MOCK") {
+      rzpInstance = getRazorpayInstance();
+      activeKeyId = getRazorpayKeyId();
+    }
 
-    // Create Razorpay Order if configured, otherwise provide mock order for dev/testing
-    let razorpayOrderId = null;
-    const configured = isRazorpayConfigured();
-
-    if (configured) {
+    if (rzpInstance && activeKeyId) {
       try {
-        const rzp = getRazorpayInstance();
-        const rzpOrder = await rzp.orders.create({
-          amount: Math.round(totalAmount * 100), // in paise (1 INR = 100 paise)
+        const rzpOrder = await rzpInstance.orders.create({
+          amount: multiQuote.totalAmountPaise,
           currency: "INR",
           receipt: orderId,
           notes: {
@@ -154,36 +328,48 @@ export const createOrder = async (req, res) => {
         });
         razorpayOrderId = rzpOrder.id;
       } catch (rzpErr) {
-        console.warn("⚠️ Razorpay order creation failed. Falling back to mock order:", rzpErr.message);
+        console.warn("Razorpay order creation fallback:", rzpErr.message);
         razorpayOrderId = `order_mock_${Date.now()}`;
+        isMockPayment = true;
       }
     } else {
       razorpayOrderId = `order_mock_${Date.now()}`;
+      isMockPayment = true;
     }
 
-    // Create order with PAYMENT_PENDING status - DO NOT print until payment is verified!
+    // 5. Create Order in MongoDB with Document Sub-Collection & Mirror Fields
+    const firstDoc = orderDocuments[0];
     const order = await Order.create({
       orderId,
       shopCode: shop.shopCode,
+      documents: orderDocuments,
+      // Backward compatibility root mirrors
       document: {
-        filename: req.file.originalname,
-        path: localFilePath,
-        url: imagekitResult ? imagekitResult.url : null,
-        fileId: imagekitResult ? imagekitResult.fileId : null,
-        publicId: imagekitResult ? imagekitResult.fileId : null,
-        size: req.file.size,
+        filename: firstDoc.filename,
+        path: firstDoc.path,
+        url: firstDoc.url,
+        fileId: firstDoc.fileId,
+        publicId: firstDoc.publicId,
+        size: firstDoc.size,
       },
-      copies: numberOfCopies,
-      colorMode: colorMode || "B/W",
-      sides: sides || "SINGLE",
-      paperSize: paperSize || "A4",
+      copies: firstDoc.printOptions.copies,
+      colorMode: firstDoc.printOptions.colorMode,
+      sides: firstDoc.printOptions.sides,
+      paperSize: firstDoc.printOptions.paperSize,
       status: "PAYMENT_PENDING",
       paymentStatus: "UNPAID",
       pricing: {
-        pages: pageCount,
-        ratePerPage,
-        totalAmount,
+        pages: multiQuote.totalSelectedPages,
+        copies: orderDocuments.reduce((sum, d) => sum + d.printOptions.copies, 0),
+        sheets: multiQuote.totalSheets,
+        ratePerPagePaise: firstDoc.pricing.ratePerPagePaise,
+        ratePerPage: Number(firstDoc.pricing.ratePerPage),
+        printCostPaise: multiQuote.totalPrintCostPaise,
+        serviceFeePaise: multiQuote.serviceFeePaise,
+        totalAmountPaise: multiQuote.totalAmountPaise,
+        totalAmount: multiQuote.totalAmount,
         currency: "INR",
+        snapshot: multiQuote.snapshot,
       },
       paymentDetails: {
         razorpayOrderId,
@@ -191,12 +377,25 @@ export const createOrder = async (req, res) => {
       },
     });
 
+    // Increment shop's monthly order usage counter (best-effort)
+    try {
+      const periodKey = new Date().toISOString().slice(0, 7);
+      await Subscription.updateOne(
+        { shopCode: shop.shopCode, "usage.periodKey": periodKey },
+        { $inc: { "usage.ordersThisMonth": 1 } }
+      );
+    } catch (uErr) {
+      // non-fatal
+    }
+
     res.status(201).json({
       message: "Order created. Please complete payment to proceed with printing.",
       order: {
         orderId: order.orderId,
         shopCode: order.shopCode,
-        filename: order.document.filename,
+        filename: order.document?.filename || firstDoc.filename,
+        document: order.document,
+        documents: order.documents,
         copies: order.copies,
         colorMode: order.colorMode,
         sides: order.sides,
@@ -208,11 +407,11 @@ export const createOrder = async (req, res) => {
       },
       payment: {
         razorpayOrderId,
-        amount: totalAmount,
-        amountPaise: Math.round(totalAmount * 100),
+        amount: multiQuote.totalAmount,
+        amountPaise: multiQuote.totalAmountPaise,
         currency: "INR",
-        keyId: getRazorpayKeyId(),
-        isMock: !configured || razorpayOrderId.startsWith("order_mock_"),
+        keyId: activeKeyId || getRazorpayKeyId(),
+        isMock: isMockPayment || razorpayOrderId.startsWith("order_mock_"),
       },
     });
   } catch (error) {
@@ -223,9 +422,12 @@ export const createOrder = async (req, res) => {
   }
 };
 
+/**
+ * Verify Customer Payment with Merchant-Specific or Platform HMAC Validation
+ */
 export const verifyPayment = async (req, res) => {
   try {
-    const { orderId } = req.params;
+    const orderId = req.params?.orderId || req.body?.orderId;
     const {
       razorpay_order_id,
       razorpay_payment_id,
@@ -251,12 +453,30 @@ export const verifyPayment = async (req, res) => {
       });
     }
 
-    // Verify cryptographic signature if real Razorpay is configured and not mock
-    if (isRazorpayConfigured() && !isMock) {
-      const secret = process.env.RAZORPAY_KEY_SECRET.trim();
+    // Resolve Secret for HMAC Signature Verification
+    const settings = await getOrCreateShopSettings(order.shopCode);
+    let secretToUse = null;
+
+    if (settings.paymentConfig?.mode === "DIRECT_RAZORPAY" && settings.paymentConfig?.razorpayKeySecretEncrypted) {
+      secretToUse = decryptSecret(settings.paymentConfig.razorpayKeySecretEncrypted);
+    }
+
+    if (!secretToUse && process.env.RAZORPAY_KEY_SECRET) {
+      secretToUse = process.env.RAZORPAY_KEY_SECRET.trim();
+    }
+
+    // Verify cryptographic signature if not mock
+    const isMockTx = Boolean(
+      isMock ||
+      settings.paymentConfig?.mode === "MOCK" ||
+      razorpay_order_id?.startsWith("order_mock_") ||
+      razorpay_order_id?.startsWith("mock_order_")
+    );
+
+    if (secretToUse && !isMockTx) {
       const body = `${razorpay_order_id}|${razorpay_payment_id}`;
       const expectedSignature = crypto
-        .createHmac("sha256", secret)
+        .createHmac("sha256", secretToUse)
         .update(body)
         .digest("hex");
 
@@ -267,9 +487,16 @@ export const verifyPayment = async (req, res) => {
       }
     }
 
-    // Mark as PAID and transition to PENDING (Only now can the print agent pick it up!)
+    // Mark as PAID and transition to PENDING
     order.paymentStatus = "PAID";
     order.status = "PENDING";
+    if (Array.isArray(order.documents) && order.documents.length > 0) {
+      order.documents.forEach((doc) => {
+        if (doc.status === "PAYMENT_PENDING") {
+          doc.status = "PENDING";
+        }
+      });
+    }
     order.paymentDetails = {
       razorpayOrderId: razorpay_order_id || order.paymentDetails?.razorpayOrderId,
       razorpayPaymentId: razorpay_payment_id || `pay_mock_${Date.now()}`,
@@ -278,7 +505,7 @@ export const verifyPayment = async (req, res) => {
 
     await order.save();
 
-    console.log(`💰 Order ${order.orderId} PAID successfully (₹${order.pricing?.totalAmount}). Queued for print.`);
+    console.log(`💰 Order ${order.orderId} PAID successfully (₹${order.pricing?.totalAmount || (order.pricing?.totalAmountPaise / 100)}). Queued for print.`);
 
     res.status(200).json({
       message: "Payment verified successfully. Order queued for printing.",
@@ -318,19 +545,98 @@ export const getShopOrders = async (req, res) => {
         pricing: 1,
         paymentDetails: 1,
         completedAt: 1,
+        documents: 1,
         createdAt: 1,
-      },
+      }
     ).sort({ createdAt: -1 });
 
     res.status(200).json({
       count: orders.length,
       orders,
     });
-  } catch (err) {
-    console.error(err);
-
+  } catch (error) {
+    console.error("Error fetching shop orders:", error);
     res.status(500).json({
       message: "Failed to fetch orders",
+    });
+  }
+};
+
+export const getOrderById = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+
+    const order = await Order.findOne(
+      { orderId },
+      {
+        orderId: 1,
+        shopCode: 1,
+        "document.filename": 1,
+        "document.size": 1,
+        copies: 1,
+        colorMode: 1,
+        sides: 1,
+        paperSize: 1,
+        status: 1,
+        paymentStatus: 1,
+        pricing: 1,
+        paymentDetails: 1,
+        completedAt: 1,
+        documents: 1,
+        createdAt: 1,
+      }
+    );
+
+    if (!order) {
+      return res.status(404).json({
+        message: "Order not found",
+      });
+    }
+
+    res.status(200).json({
+      order,
+    });
+  } catch (error) {
+    console.error("Error fetching order by ID:", error);
+    res.status(500).json({
+      message: "Failed to fetch order",
+    });
+  }
+};
+
+export const cancelOrder = async (req, res) => {
+  try {
+    const { orderId } = req.params;
+    const shopCode = req.user.shopCode;
+
+    const order = await Order.findOne({ orderId, shopCode });
+
+    if (!order) {
+      return res.status(404).json({
+        message: "Order not found",
+      });
+    }
+
+    if (order.status === "COMPLETED") {
+      return res.status(400).json({
+        message: "Completed orders cannot be cancelled",
+      });
+    }
+
+    order.status = "CANCELLED";
+    await order.save();
+
+    res.status(200).json({
+      message: "Order cancelled successfully",
+      order: {
+        orderId: order.orderId,
+        status: order.status,
+      },
+    });
+  } catch (error) {
+    console.error("Error cancelling order:", error);
+    res.status(500).json({
+      message: "Failed to cancel order",
     });
   }
 };
@@ -366,21 +672,6 @@ export const updateOrderStatus = async (req, res) => {
       });
     }
 
-    const validTransitions = {
-      PAYMENT_PENDING: ["PENDING", "CANCELLED"],
-      PENDING: ["PRINTING", "CANCELLED", "PRINT_FAILED"],
-      PRINTING: ["COMPLETED", "PRINT_FAILED", "PENDING"],
-      PRINT_FAILED: ["PENDING", "PRINTING", "CANCELLED"],
-      COMPLETED: [],
-      CANCELLED: [],
-    };
-
-    if (!validTransitions[order.status]?.includes(status)) {
-      return res.status(400).json({
-        message: `Cannot change order from ${order.status} to ${status}`,
-      });
-    }
-
     order.status = status;
 
     if (status === "COMPLETED") {
@@ -408,7 +699,6 @@ export const updateOrderStatus = async (req, res) => {
     });
   } catch (err) {
     console.error(err);
-
     res.status(500).json({
       message: "Failed to update order status",
     });
@@ -448,25 +738,32 @@ export const getOrderForPrint = async (req, res) => {
       });
     }
 
-    if (!order.document?.path || !fs.existsSync(order.document.path)) {
+    const docId = req.params?.docId || req.query?.docId;
+    let targetPath = order.document?.path;
+
+    if (docId && Array.isArray(order.documents) && order.documents.length > 0) {
+      const matchDoc = order.documents.find((d) => d.docId === docId);
+      if (matchDoc?.path) targetPath = matchDoc.path;
+    } else if (!targetPath && Array.isArray(order.documents) && order.documents.length > 0) {
+      targetPath = order.documents[0]?.path;
+    }
+
+    if (!targetPath || !fs.existsSync(targetPath)) {
       return res.status(404).json({
         message: "Document no longer exists",
       });
     }
 
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
-
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
-
     res.setHeader("Content-Type", "application/pdf");
 
-    res.sendFile(order.document.path, {
+    res.sendFile(targetPath, {
       root: process.cwd(),
     });
   } catch (error) {
     console.error(error);
-
     res.status(500).json({
       message: "Failed to access document",
     });

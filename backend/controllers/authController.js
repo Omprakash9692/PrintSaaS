@@ -28,7 +28,9 @@ export const register = async (req,res) => {
             ownerName,
             email,
             password: hashedPassword,
-            shopCode
+            shopCode,
+            role: "SHOP_OWNER",
+            status: "ACTIVE"
         });
 
         return res.status(201).json({
@@ -38,7 +40,9 @@ export const register = async (req,res) => {
                 shopName:user.shopName,
                 ownerName:user.ownerName,
                 email:user.email,
-                shopCode:user.shopCode
+                shopCode:user.shopCode,
+                role:user.role,
+                status:user.status
             }
         });
     } catch (error) {
@@ -67,7 +71,27 @@ export const login = async (req,res)=>{
             return res.status(400).json({message:"Invalid credentials"});
         }
 
-        const token = jwt.sign({id:user._id, shopCode: user.shopCode}, process.env.JWT_SECRET, {expiresIn:"1d"});
+        if (user.status === "SUSPENDED") {
+            return res.status(403).json({
+                message: `Your shop account is suspended${user.suspensionReason ? `: ${user.suspensionReason}` : ""}. Please contact support.`
+            });
+        }
+
+        if (user.status === "REJECTED") {
+            return res.status(403).json({
+                message: "Your shop registration was rejected. Please contact support."
+            });
+        }
+
+        user.lastLoginAt = new Date();
+        await user.save();
+
+        const role = user.role || "SHOP_OWNER";
+        const token = jwt.sign(
+            { id: user._id, shopCode: user.shopCode || null, role, email: user.email },
+            process.env.JWT_SECRET,
+            { expiresIn: "1d" }
+        );
 
         return res.status(200).json({
             message:"Login successful",
@@ -77,7 +101,9 @@ export const login = async (req,res)=>{
                 shopName: user.shopName,
                 ownerName: user.ownerName,
                 email: user.email,
-                shopCode: user.shopCode
+                shopCode: user.shopCode,
+                role,
+                status: user.status || "ACTIVE"
             }
         });
     } catch (error) {

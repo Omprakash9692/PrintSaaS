@@ -1,0 +1,12 @@
+{
+  "orderId": "test_param_check",
+  "printedAt": "2026-11-14T04:38:12.622Z",
+  "targetPrinter": "Test Color",
+  "colorMode": "COLOR",
+  "monochrome": false,
+  "sides": "SINGLE",
+  "paperSize": "A4",
+  "copies": 1,
+  "simulatedPages": 1,
+  "status": "SPOOLED_SUCCESS"
+}

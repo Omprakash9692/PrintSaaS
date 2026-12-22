@@ -1,5 +1,10 @@
-const ADMIN_API_URL =
-  import.meta.env.VITE_API_URL || "http://localhost:5000/api";
+const normalizeApiBase = (raw) => {
+  if (!raw) return "http://localhost:5000/api";
+  const clean = raw.trim().replace(/\/+$/, "");
+  return clean.endsWith("/api") ? clean : `${clean}/api`;
+};
+
+const ADMIN_API_URL = normalizeApiBase(import.meta.env.VITE_API_URL);
 
 export const getAdminToken = () => localStorage.getItem("admin_token");
 export const getAdminUser = () => {

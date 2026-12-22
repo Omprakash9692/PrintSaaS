@@ -53,6 +53,7 @@ const parseOrigins = (raw) => {
 
 const allowedOrigins = [
   ...parseOrigins(process.env.FRONTEND_URL),
+  ...parseOrigins(process.env.ADMIN_FRONTEND_URL),
   "http://localhost:5173",
   "http://localhost:5174",
 ];
